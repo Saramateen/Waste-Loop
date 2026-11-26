@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+flask
+requests
+pillow
+python-dotenv
+gunicorn
