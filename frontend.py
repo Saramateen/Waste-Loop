@@ -1,7 +1,9 @@
 import base64
+import hmac
+import logging
 import os
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import requests
@@ -21,22 +23,35 @@ try:
 except ImportError:
     pass
 
-# ---------------- Configuration ----------------
+# ---------------- Logging & Configuration ----------------
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("wasteloop.frontend")
+
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
+API_TIMEOUT = int(os.getenv("API_TIMEOUT", "65"))
+IST = timezone(timedelta(hours=5, minutes=30))
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY", "wasteloop-frontend-secret")
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = os.getenv("COOKIE_SAMESITE", "Lax")
+app.config["SESSION_COOKIE_SECURE"] = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+
+http = requests.Session()
 
 CATS = [
     {"n": "Plastic", "c": "#2563eb", "i": "🧴", "co2": 1.7},
     {"n": "Paper & Cardboard", "c": "#b45309", "i": "📦", "co2": 1.1},
-    {"n": "Metal", "c": "#64748b", "i": "🔩", "co2": 6.0},
+    {"n": "Metal", "c": "#475569", "i": "🔩", "co2": 6.0},
     {"n": "Glass", "c": "#0d9488", "i": "🫙", "co2": 0.35},
     {"n": "E-Waste", "c": "#7c3aed", "i": "🔌", "co2": 8.5},
     {"n": "Organic", "c": "#15803d", "i": "🍂", "co2": 0.6},
     {"n": "Textile", "c": "#db2777", "i": "👕", "co2": 3.6},
-    {"n": "Other", "c": "#475569", "i": "♻️", "co2": 0.8},
+    {"n": "Other", "c": "#334155", "i": "♻️", "co2": 0.8},
 ]
 CAT_MAP = {c["n"]: c for c in CATS}
 
@@ -52,13 +67,13 @@ VALID_ACTIONS = list(ACTION_META.keys())
 
 CHAT_STARTERS = [
     "What should I do with old batteries?",
-    "Can this plastic be recycled?",
-    "How can I reuse these bottles?",
+    "How can I reuse plastic bottles creatively?",
     "How do I compost kitchen waste at home?",
+    "Explain how circular economy reduces CO₂",
 ]
 
 
-# ---------------- Helpers ----------------
+# ---------------- Helpers & Security ----------------
 def cat_of(name: str) -> dict:
     return CAT_MAP.get(name, CATS[-1])
 
@@ -67,8 +82,10 @@ def action_meta(action: str) -> dict:
     return ACTION_META.get(action, ACTION_META["Recycle"])
 
 
-def fmt_inr(n: float) -> str:
-    val = round(float(n), 2)
+def fmt_inr(n: Optional[float]) -> str:
+    val = round(float(n or 0), 2)
+    neg = val < 0
+    val = abs(val)
     if val == int(val):
         s = str(int(val))
         dec = ""
@@ -76,22 +93,28 @@ def fmt_inr(n: float) -> str:
         s, dec = f"{val:.2f}".split(".")
         dec = "." + dec.rstrip("0")
     if len(s) <= 3:
-        return s + dec
-    last3, rest, parts = s[-3:], s[:-3], []
-    while len(rest) > 2:
-        parts.append(rest[-2:])
-        rest = rest[:-2]
-    if rest:
-        parts.append(rest)
-    return ",".join(reversed(parts)) + "," + last3 + dec
+        out = s + dec
+    else:
+        last3, rest, parts = s[-3:], s[:-3], []
+        while len(rest) > 2:
+            parts.append(rest[-2:])
+            rest = rest[:-2]
+        if rest:
+            parts.append(rest)
+        out = ",".join(reversed(parts)) + "," + last3 + dec
+    return f"-{out}" if neg else out
 
 
-def fmt_datetime(ms: int) -> str:
-    return datetime.fromtimestamp(ms / 1000).strftime("%d %b %Y, %I:%M %p")
+def fmt_datetime(ms: Optional[int]) -> str:
+    if not ms:
+        return ""
+    return datetime.fromtimestamp(ms / 1000, tz=IST).strftime("%d %b %Y, %I:%M %p")
 
 
-def fmt_date(ms: int) -> str:
-    return datetime.fromtimestamp(ms / 1000).strftime("%d/%m/%Y")
+def fmt_date(ms: Optional[int]) -> str:
+    if not ms:
+        return ""
+    return datetime.fromtimestamp(ms / 1000, tz=IST).strftime("%d/%m/%Y")
 
 
 def guest_id() -> str:
@@ -100,37 +123,80 @@ def guest_id() -> str:
     return session["guest_chat_id"]
 
 
+def get_csrf_token() -> str:
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    return session["csrf_token"]
+
+
+@app.before_request
+def check_csrf():
+    if request.method == "POST":
+        expected = session.get("csrf_token", "")
+        sent = request.form.get("csrf_token", "")
+        if not expected or not sent or not hmac.compare_digest(expected, sent):
+            flash("Session expired or invalid form submission. Please try again.", "warn")
+            return redirect(request.referrer or url_for("home"))
+
+
+@app.errorhandler(413)
+def handle_too_large(_err):
+    flash("Image is too large. Please upload a photo under 10 MB.", "warn")
+    return redirect(request.referrer or url_for("home"))
+
+
 # ---------------- Backend API Client ----------------
-def api(method: str, path: str, payload: Optional[dict] = None, params: Optional[dict] = None) -> tuple[Optional[dict], Optional[str]]:
+def api_call(
+    method: str,
+    path: str,
+    payload: Optional[dict] = None,
+    params: Optional[dict] = None,
+) -> tuple[Optional[dict], Optional[str], int]:
     headers = {}
     token = session.get("token")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        resp = requests.request(
+        resp = http.request(
             method,
             f"{BACKEND_URL}{path}",
             json=payload,
             params=params,
             headers=headers,
-            timeout=35,
+            timeout=API_TIMEOUT,
         )
-        data = resp.json() if resp.content else {}
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:
+            data = {}
         if resp.ok:
-            return data, None
-        return None, data.get("detail") or f"Backend error ({resp.status_code})"
-    except requests.exceptions.ConnectionError:
-        return None, f"Backend server offline at {BACKEND_URL}. Start it with: uvicorn backend:app --port 8000"
+            return data, None, resp.status_code
+        detail = data.get("detail") if isinstance(data, dict) else None
+        return None, detail or f"Request failed ({resp.status_code}). Please try again.", resp.status_code
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+        logger.warning("Backend unreachable on %s %s: %s", method, path, exc)
+        return None, "Service is waking up or temporarily unavailable. Please retry in a few seconds.", 503
     except Exception as exc:
-        return None, str(exc)
+        logger.exception("Unexpected API error on %s %s", method, path)
+        return None, f"Unexpected error: {exc}", 500
+
+
+def api(
+    method: str,
+    path: str,
+    payload: Optional[dict] = None,
+    params: Optional[dict] = None,
+) -> tuple[Optional[dict], Optional[str]]:
+    data, err, _ = api_call(method, path, payload=payload, params=params)
+    return data, err
 
 
 def fetch_session_user() -> tuple[Optional[dict], int]:
     if not session.get("token"):
         return None, 0
-    data, err = api("GET", "/api/auth/me")
+    data, err, status = api_call("GET", "/api/auth/me")
     if err or not data:
-        if err and "offline" not in err.lower():
+        if status == 401:
             session.pop("token", None)
         return None, 0
     return data["user"], data.get("cart_count", 0)
@@ -152,11 +218,17 @@ def render_page(page: str, me: Optional[dict] = None, cart_count: int = 0, **ctx
         fmt=fmt_inr,
         fmt_dt=fmt_datetime,
         fmt_date=fmt_date,
+        csrf_token=get_csrf_token,
         **ctx,
     )
 
 
 # ---------------- Routes ----------------
+@app.route("/health", methods=["GET", "HEAD"])
+def health():
+    return {"status": "ok"}, 200
+
+
 @app.route("/")
 def home():
     data, err = api("GET", "/api/home")
@@ -216,7 +288,14 @@ def scan_page():
             if not sid:
                 flash("Scan or upload a photo first.", "warn")
                 return redirect(url_for("scan_page"))
-            api("PUT", f"/api/scan/{sid}", {"cat": request.form.get("cat", "Other"), "item": request.form.get("item", "")})
+            _, err = api(
+                "PUT",
+                f"/api/scan/{sid}",
+                {"cat": request.form.get("cat", "Other"), "item": request.form.get("item", "")},
+            )
+            if err:
+                flash(err, "warn")
+                return redirect(url_for("scan_page"))
             session["sell_scan_id"] = sid
             me, _ = fetch_session_user()
             if not me:
@@ -242,13 +321,13 @@ def scan_page():
     scan = None
     sid = session.get("scan_id")
     if sid:
-        res, err = api("GET", f"/api/scan/{sid}")
+        res, err, status = api_call("GET", f"/api/scan/{sid}")
         if res and not err:
             scan = res["scan"]
-        elif err and "offline" in err.lower():
-            flash(err, "warn")
-        else:
+        elif status == 404:
             session.pop("scan_id", None)
+        elif err:
+            flash(err, "warn")
     return render_page("scan", scan=scan)
 
 
@@ -258,7 +337,7 @@ def chat_page():
     if request.method == "POST":
         if request.form.get("action") == "clear":
             _, err = api("DELETE", "/api/chat", params={"guest_id": gid})
-            flash(err or "Chat history cleared.", "warn" if err else "")
+            flash(err or "Chat history cleared.", "warn" if err else "ok")
             return redirect(url_for("chat_page"))
 
         msg = request.form.get("message", "").strip()
@@ -306,7 +385,7 @@ def impact_page():
             "my_kg": 0, "my_co2": 0, "trees": 0, "car_km": 0,
             "phone_charges": 0, "breakdown": [], "max_co2": 1, "recent_logs": [],
         }
-        return render_page("impact", stats=empty, ai_insight="Start backend.py to view live environmental impact.")
+        return render_page("impact", stats=empty, ai_insight="Live environmental impact is temporarily unavailable.")
     return render_page("impact", stats=data["stats"], ai_insight=data["ai_insight"])
 
 
@@ -421,10 +500,10 @@ def sell_page():
     pf = None
     sid = session.get("sell_scan_id")
     if sid:
-        sres, _ = api("GET", f"/api/scan/{sid}")
+        sres, _, status = api_call("GET", f"/api/scan/{sid}")
         if sres:
             pf = sres["scan"]
-        else:
+        elif status == 404:
             session.pop("sell_scan_id", None)
 
     return render_page(
@@ -494,7 +573,7 @@ def sell_publish():
 @app.route("/sell/delete/<lot_id>", methods=["POST"])
 def sell_delete(lot_id: str):
     _, err = api("DELETE", f"/api/listings/{lot_id}")
-    flash(err or "Lot removed.", "warn" if err else "")
+    flash(err or "Lot removed.", "warn" if err else "ok")
     return redirect(url_for("sell_page"))
 
 
@@ -532,7 +611,7 @@ def login_page():
 
         session["token"] = res["token"]
         user = res["user"]
-        flash(f"Welcome, {user['name'].split()[0]}", "ok")
+        flash(f"Welcome, {user['name'].split()[0]}!", "ok")
         return redirect(url_for("market_page" if user["role"] == "buyer" else "sell_page"))
 
     return render_page("login", mode=mode)
@@ -542,110 +621,474 @@ def login_page():
 def logout():
     api("POST", "/api/auth/logout")
     session.clear()
-    flash("Logged out.")
+    flash("Logged out.", "ok")
     return redirect(url_for("home"))
 
 
-# ---------------- Exact WasteLoop HTML/CSS Template ----------------
+# ---------------- Glassmorphic WasteLoop HTML/CSS/JS Template ----------------
 TEMPLATE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#5FC52E">
 <title>WasteLoop – AI Waste-to-Resource Marketplace</title>
+<script>
+(function(){
+  try {
+    var saved = localStorage.getItem("wl-theme");
+    if (saved === "dark" || saved === "light") {
+      document.documentElement.setAttribute("data-theme", saved);
+    }
+  } catch (e) {}
+})();
+</script>
 <style>
-:root{--p:#15803d;--p2:#0b4d2c;--acc:#f59e0b;--bg:#f3f6f4;--card:#fff;--tx:#0f172a;--mut:#64748b;--bd:#e2e8f0;--red:#dc2626;--sh:0 1px 2px rgba(15,23,42,.05),0 14px 30px -16px rgba(15,23,42,.25);--r:18px}
-@media(prefers-color-scheme:dark){:root{--bg:#08110d;--card:#101b15;--tx:#e7f3ec;--mut:#8fa89a;--bd:#1f3129;--sh:none}}
+:root{
+  --grad: linear-gradient(90deg, #6EEE87, #5FC52E);
+  --p: #0a6831;
+  --p2: #043318;
+  --acc: #f59e0b;
+  --red: #dc2626;
+  --card: rgba(255, 255, 255, 0.64);
+  --card-hover: rgba(255, 255, 255, 0.76);
+  --nav-bg: rgba(255, 255, 255, 0.56);
+  --tx: #031d0e;
+  --mut: #254a34;
+  --on-bg: #031d0e;
+  --on-bg-mut: #063519;
+  --bd: rgba(4, 51, 24, 0.16);
+  --glass-bd: rgba(255, 255, 255, 0.58);
+  --glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.78), inset 0 -1px 0 rgba(4, 51, 24, 0.05);
+  --input-bg: rgba(255, 255, 255, 0.76);
+  --btn-bg: #043318;
+  --btn-tx: #ffffff;
+  --btn-hover: #074f26;
+  --chip-bg: rgba(255, 255, 255, 0.60);
+  --chip-tx: #031d0e;
+  --sh: 0 8px 28px -10px rgba(4, 35, 17, 0.20), 0 2px 6px -2px rgba(4, 35, 17, 0.08);
+  --sh-hover: 0 16px 38px -12px rgba(4, 35, 17, 0.28), 0 4px 12px -4px rgba(4, 35, 17, 0.12);
+  --r: 22px;
+}
+html[data-theme="dark"]{
+  --p: #6EEE87;
+  --p2: #5FC52E;
+  --card: rgba(6, 22, 13, 0.58);
+  --card-hover: rgba(8, 30, 18, 0.70);
+  --nav-bg: rgba(5, 19, 11, 0.62);
+  --tx: #ecfdf5;
+  --mut: #a3cbb2;
+  --on-bg: #f0fdf4;
+  --on-bg-mut: #bbf7d0;
+  --bd: rgba(110, 238, 135, 0.20);
+  --glass-bd: rgba(110, 238, 135, 0.26);
+  --glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+  --input-bg: rgba(4, 15, 9, 0.72);
+  --btn-bg: linear-gradient(90deg, #6EEE87, #5FC52E);
+  --btn-tx: #031d0e;
+  --btn-hover: linear-gradient(90deg, #86f49b, #6cd13a);
+  --chip-bg: rgba(6, 22, 13, 0.56);
+  --chip-tx: #ecfdf5;
+  --sh: 0 12px 34px -12px rgba(0, 0, 0, 0.58);
+  --sh-hover: 0 18px 44px -12px rgba(0, 0, 0, 0.72);
+}
 *{box-sizing:border-box}
-body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:radial-gradient(1200px 500px at 10% -10%,color-mix(in srgb,var(--p) 14%,transparent),transparent),var(--bg);color:var(--tx);min-height:100vh}
+html{scroll-behavior:smooth}
+body{
+  margin:0;
+  font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  background: linear-gradient(90deg, #6EEE87, #5FC52E);
+  background-attachment: fixed;
+  color:var(--tx);
+  min-height:100vh;
+  display:flex;
+  flex-direction:column;
+  -webkit-font-smoothing:antialiased;
+}
+/* Subtle specular light orbs so glass panels refract smoothly */
+body::after{
+  content:"";
+  position:fixed;
+  inset:0;
+  z-index:0;
+  pointer-events:none;
+  background:
+    radial-gradient(620px circle at 12% 14%, rgba(255, 255, 255, 0.28), transparent 62%),
+    radial-gradient(540px circle at 88% 82%, rgba(255, 255, 255, 0.18), transparent 60%);
+}
+html[data-theme="dark"] body::before{
+  content:"";
+  position:fixed;
+  inset:0;
+  z-index:0;
+  pointer-events:none;
+  background:
+    radial-gradient(680px circle at 16% 12%, rgba(110, 238, 135, 0.16), transparent 52%),
+    radial-gradient(600px circle at 86% 84%, rgba(95, 197, 46, 0.14), transparent 54%),
+    rgba(3, 16, 9, 0.80);
+}
+html[data-theme="dark"] body::after{display:none}
 a{color:inherit;text-decoration:none}
-h1,h2,h3{line-height:1.2;margin:0 0 .5rem;letter-spacing:-.01em}
-h1{font-size:clamp(2rem,5vw,3.2rem);letter-spacing:-.03em}h2{font-size:1.5rem}h3{font-size:1.05rem}
-.meta{color:var(--mut);font-size:13px}
-.nav{position:sticky;top:0;z-index:20;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:10px clamp(14px,4vw,40px);background:color-mix(in srgb,var(--card) 82%,transparent);backdrop-filter:blur(14px);border-bottom:1px solid var(--bd)}
-.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:18px}
-.logo{display:grid;place-items:center;width:36px;height:36px;border-radius:11px;background:linear-gradient(135deg,var(--p),var(--acc));color:#fff;font-size:18px}
-.links{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
-.links a{padding:8px 12px;border-radius:10px;color:var(--mut);font-weight:600;position:relative}
-.links a:hover{background:var(--bd);color:var(--tx)}
-.links a.on{color:var(--p);background:color-mix(in srgb,var(--p) 12%,transparent)}
-.count{position:absolute;top:0;right:-2px;background:var(--acc);color:#1c1300;font-size:11px;font-weight:800;border-radius:99px;padding:0 6px;min-width:18px;text-align:center}
-main{max-width:1180px;margin:0 auto;padding:clamp(16px,3vw,32px)}
-.page{animation:rise .35s ease both}
-@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:var(--r);padding:clamp(16px,2.4vw,24px);box-shadow:var(--sh)}
-.hero{position:relative;overflow:hidden;border-radius:26px;padding:clamp(26px,6vw,64px);background:radial-gradient(circle at 85% 15%,rgba(245,158,11,.4),transparent 42%),linear-gradient(135deg,var(--p2),var(--p) 60%,#22c55e);color:#fff;display:grid;gap:22px;grid-template-columns:1.3fr 1fr;align-items:center}
-.hero p{opacity:.92;max-width:52ch;font-size:1.05rem}
-.hero .btn.alt{color:#fff;border-color:rgba(255,255,255,.7)}
+h1,h2,h3{line-height:1.2;margin:0 0 .45rem;letter-spacing:-.02em}
+h1{font-size:clamp(2rem,5vw,3.25rem);letter-spacing:-.035em}
+h2{font-size:clamp(1.35rem,2.6vw,1.7rem)}
+h3{font-size:1.06rem}
+.meta{color:var(--mut);font-size:13.5px}
+.on-bg{color:var(--on-bg)}
+.on-bg-mut{color:var(--on-bg-mut);font-size:15px;font-weight:500;margin:0}
+.page-head{margin-bottom:20px}
+.page-head h2{color:var(--on-bg)}
+.sec-title{color:var(--on-bg);margin:0 0 14px;font-size:1.35rem}
+
+/* Frosted Glass Navbar */
+.nav{
+  position:sticky;top:0;z-index:30;
+  display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+  padding:11px clamp(14px,4vw,40px);
+  background:var(--nav-bg);
+  backdrop-filter:blur(22px) saturate(185%);
+  -webkit-backdrop-filter:blur(22px) saturate(185%);
+  border-bottom:1px solid var(--glass-bd);
+  box-shadow:0 6px 26px -14px rgba(4, 35, 17, 0.28), var(--glass-sheen);
+}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:18.5px;letter-spacing:-.02em}
+.logo{
+  display:grid;place-items:center;width:36px;height:36px;border-radius:12px;
+  background:var(--grad);color:#031d0e;font-size:19px;font-weight:900;
+  box-shadow:0 6px 16px -6px rgba(4, 51, 24, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  border:1px solid rgba(4, 51, 24, 0.14);
+}
+.links{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.links a{
+  padding:7px 12px;border-radius:11px;color:var(--mut);font-weight:700;
+  position:relative;transition:background .16s,color .16s,transform .15s;
+}
+.links a:hover{background:rgba(255, 255, 255, 0.42);color:var(--tx)}
+html[data-theme="dark"] .links a:hover{background:rgba(110, 238, 135, 0.14)}
+.links a.on{
+  color:#031d0e;
+  background:var(--grad);
+  box-shadow:0 6px 14px -8px rgba(4, 51, 24, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+.count{
+  position:absolute;top:-3px;right:-3px;
+  background:#043318;color:#6EEE87;
+  font-size:11px;font-weight:800;border-radius:99px;padding:1px 6px;min-width:18px;text-align:center;
+  border:1.5px solid #6EEE87;
+}
+.user-badge{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:5px 11px;border-radius:99px;font-size:12.5px;font-weight:700;
+  background:var(--input-bg);color:var(--tx);border:1px solid var(--glass-bd);
+  backdrop-filter:blur(10px);
+}
+
+/* Theme Toggle Switch */
+.theme-btn{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:6px 12px;border-radius:99px;border:1px solid var(--glass-bd);
+  background:var(--input-bg);color:var(--tx);font:inherit;font-size:12.5px;font-weight:700;
+  cursor:pointer;backdrop-filter:blur(10px);
+  box-shadow:var(--glass-sheen);
+  transition:transform .16s,border-color .16s,background .16s;
+}
+.theme-btn:hover{transform:translateY(-1px);border-color:var(--p)}
+
+/* Layout */
+main{
+  position:relative;z-index:1;
+  width:100%;max-width:1180px;margin:0 auto;
+  padding:clamp(18px,3vw,34px) clamp(14px,3vw,28px) 44px;
+  flex:1;
+}
+.page{animation:rise .32s cubic-bezier(.2,.7,.2,1) both}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+
+/* Tactile Glass Cards */
+.card{
+  background:var(--card);
+  backdrop-filter:blur(22px) saturate(180%);
+  -webkit-backdrop-filter:blur(22px) saturate(180%);
+  border:1px solid var(--glass-bd);
+  border-radius:var(--r);
+  padding:clamp(16px,2.4vw,24px);
+  box-shadow:var(--sh), var(--glass-sheen);
+}
+.hero{
+  position:relative;overflow:hidden;border-radius:28px;
+  padding:clamp(26px,5.5vw,58px);
+  background:
+    radial-gradient(circle at 86% 14%, rgba(110, 238, 135, 0.30), transparent 45%),
+    radial-gradient(circle at 12% 90%, rgba(95, 197, 46, 0.24), transparent 48%),
+    linear-gradient(135deg, rgba(4, 28, 14, 0.84), rgba(6, 56, 29, 0.78));
+  backdrop-filter:blur(22px) saturate(170%);
+  -webkit-backdrop-filter:blur(22px) saturate(170%);
+  border:1px solid rgba(110, 238, 135, 0.38);
+  color:#f0fdf4;
+  display:grid;gap:24px;grid-template-columns:1.35fr 1fr;align-items:center;
+  box-shadow:0 24px 52px -24px rgba(4, 30, 15, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+.hero p{color:rgba(240, 253, 244, 0.92);max-width:52ch;font-size:1.04rem;margin:0}
+.hero .btn.alt{color:#f0fdf4;border-color:rgba(110, 238, 135, 0.65);background:rgba(110, 238, 135, 0.10);backdrop-filter:blur(10px)}
+.hero .btn.alt:hover{background:rgba(110, 238, 135, 0.20)}
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.stat{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);border-radius:16px;padding:16px;backdrop-filter:blur(6px)}
-.stat b{display:block;font-size:1.8rem}
-.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
-.g4{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
-.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+.stat{
+  background:rgba(255, 255, 255, 0.10);
+  border:1px solid rgba(110, 238, 135, 0.26);
+  border-radius:17px;padding:16px;
+  backdrop-filter:blur(14px);
+  box-shadow:inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+.stat b{display:block;font-size:1.75rem;color:#6EEE87;letter-spacing:-.02em}
+.stat span{font-size:13px;color:rgba(240, 253, 244, 0.88)}
+
+.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:15px}
+.g4{display:grid;grid-template-columns:repeat(4,1fr);gap:15px}
+.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(235px,1fr))}
 .two{display:grid;gap:18px;grid-template-columns:1fr 1fr;align-items:start}
-@media(max-width:820px){.hero,.two,.g3,.g4{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}}
-.tile{display:block;width:100%;text-align:left;cursor:pointer;background:var(--card);color:var(--tx);font:inherit;border:1px solid var(--bd);border-radius:var(--r);padding:18px;box-shadow:var(--sh);transition:transform .15s,border-color .15s}
-.tile:hover{transform:translateY(-3px);border-color:var(--c)}
-.step .n{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;background:color-mix(in srgb,var(--p) 14%,transparent);color:var(--p);font-weight:800;margin-bottom:10px}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:11px 18px;border-radius:12px;border:1.5px solid transparent;background:var(--p);color:#fff;font:inherit;font-weight:700;cursor:pointer;transition:transform .15s,box-shadow .15s,opacity .15s;box-shadow:0 10px 20px -12px var(--p)}
-.btn:hover:not(:disabled){transform:translateY(-1px)}
-.btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
-.btn.alt{background:transparent;color:var(--p);border-color:var(--p);box-shadow:none}
-.btn.warm{background:var(--acc);color:#1c1300;box-shadow:0 10px 20px -12px var(--acc)}
-.btn.danger{background:transparent;color:var(--red);border-color:color-mix(in srgb,var(--red) 40%,transparent);box-shadow:none}
+@media(max-width:860px){.hero,.two,.g3,.g4{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}}
+
+.tile{
+  display:block;width:100%;text-align:left;cursor:pointer;
+  background:var(--card);color:var(--tx);font:inherit;
+  border:1px solid var(--glass-bd);border-radius:var(--r);padding:18px;
+  backdrop-filter:blur(20px) saturate(175%);
+  -webkit-backdrop-filter:blur(20px) saturate(175%);
+  box-shadow:var(--sh), var(--glass-sheen);
+  transition:transform .18s,border-color .18s,box-shadow .18s,background .18s;
+}
+.tile:hover{transform:translateY(-4px);background:var(--card-hover);border-color:var(--c, var(--p));box-shadow:var(--sh-hover), var(--glass-sheen)}
+.step{transition:transform .18s,box-shadow .18s,background .18s}
+.step:hover{transform:translateY(-3px);background:var(--card-hover);box-shadow:var(--sh-hover), var(--glass-sheen)}
+.step .n{
+  width:38px;height:38px;border-radius:12px;display:grid;place-items:center;
+  background:var(--grad);color:#031d0e;font-weight:900;margin-bottom:10px;
+  box-shadow:inset 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+/* Buttons */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  padding:11px 18px;border-radius:12px;border:1.5px solid transparent;
+  background:var(--btn-bg);color:var(--btn-tx);
+  font:inherit;font-weight:700;cursor:pointer;
+  transition:transform .15s,box-shadow .15s,opacity .15s,background .15s;
+  box-shadow:0 10px 22px -12px rgba(4, 35, 17, 0.55);
+}
+.btn:hover:not(:disabled){transform:translateY(-1px);background:var(--btn-hover)}
+.btn:disabled{opacity:.55;cursor:not-allowed;box-shadow:none;transform:none}
+.btn.alt{background:rgba(255, 255, 255, 0.28);color:var(--tx);border-color:var(--glass-bd);box-shadow:none;backdrop-filter:blur(10px)}
+html[data-theme="dark"] .btn.alt{background:rgba(255, 255, 255, 0.06)}
+.btn.alt:hover:not(:disabled){background:rgba(255, 255, 255, 0.50);border-color:var(--p)}
+html[data-theme="dark"] .btn.alt:hover:not(:disabled){background:rgba(110, 238, 135, 0.16)}
+.btn.grad{
+  background:var(--grad);color:#031d0e;
+  box-shadow:0 10px 24px -10px rgba(95, 197, 46, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+.btn.grad:hover:not(:disabled){filter:brightness(1.04);background:var(--grad)}
+.btn.warm{
+  background:var(--acc);color:#1c1300;
+  box-shadow:0 10px 20px -12px rgba(245, 158, 11, 0.7);
+}
+.btn.warm:hover:not(:disabled){background:#fbbf24}
+.btn.danger{
+  background:rgba(220, 38, 38, 0.08);color:var(--red);
+  border-color:color-mix(in srgb,var(--red) 45%,transparent);box-shadow:none;
+}
+.btn.danger:hover:not(:disabled){background:color-mix(in srgb,var(--red) 16%,transparent)}
 .btn.sm{padding:7px 12px;font-size:13px;border-radius:10px}
 .btn.block{width:100%}
-.field{display:grid;gap:6px;margin-bottom:12px}
-.field label{font-size:13px;font-weight:600;color:var(--mut)}
-input,select,textarea{font:inherit;color:var(--tx);background:var(--bg);border:1.5px solid var(--bd);border-radius:12px;padding:11px 13px;width:100%;outline:none;transition:border-color .15s,box-shadow .15s}
-input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4px color-mix(in srgb,var(--p) 18%,transparent)}
+
+/* Inputs */
+.field{display:grid;gap:6px;margin-bottom:13px}
+.field label{font-size:13px;font-weight:700;color:var(--mut)}
+input,select,textarea{
+  font:inherit;color:var(--tx);background:var(--input-bg);
+  border:1.5px solid var(--bd);border-radius:12px;padding:10px 13px;width:100%;
+  outline:none;backdrop-filter:blur(8px);
+  transition:border-color .15s,box-shadow .15s,background .15s;
+}
+input:focus,select:focus,textarea:focus{
+  border-color:var(--p);
+  box-shadow:0 0 0 4px rgba(95, 197, 46, 0.28);
+}
+.pw-wrap{position:relative;display:flex;align-items:center}
+.pw-wrap input{padding-right:64px}
+.pw-toggle{
+  position:absolute;right:8px;border:0;background:transparent;color:var(--mut);
+  font:inherit;font-size:12.5px;font-weight:700;cursor:pointer;padding:4px 8px;border-radius:8px;
+}
+.pw-toggle:hover{color:var(--tx);background:rgba(4, 51, 24, 0.08)}
+
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .between{justify-content:space-between}
-.seg{display:flex;background:var(--bg);border:1px solid var(--bd);border-radius:12px;padding:4px;gap:4px}
-.seg a,.seg label{flex:1;text-align:center;border-radius:9px;font-weight:600;color:var(--mut);cursor:pointer;display:block}
-.seg a{padding:8px 14px}
-.seg a.on{background:var(--card);color:var(--tx);box-shadow:var(--sh)}
+
+/* Segmented Controls */
+.seg{display:flex;background:var(--input-bg);border:1px solid var(--glass-bd);border-radius:13px;padding:4px;gap:4px;backdrop-filter:blur(10px)}
+.seg a,.seg label{flex:1;text-align:center;border-radius:9px;font-weight:700;color:var(--mut);cursor:pointer;display:block}
+.seg a{padding:8px 14px;transition:background .16s,color .16s}
+.seg a.on{background:var(--grad);color:#031d0e;box-shadow:0 4px 10px -4px rgba(4, 51, 24, 0.35)}
 .seg input[type=radio]{display:none}
-.seg input[type=radio]+span{display:block;padding:8px 14px;border-radius:9px;font-weight:600;color:var(--mut)}
-.seg input[type=radio]:checked+span{background:var(--card);color:var(--tx);box-shadow:var(--sh)}
+.seg input[type=radio]+span{display:block;padding:8px 14px;border-radius:9px;font-weight:700;color:var(--mut);transition:background .16s,color .16s}
+.seg input[type=radio]:checked+span{background:var(--grad);color:#031d0e;box-shadow:0 4px 10px -4px rgba(4, 51, 24, 0.35)}
+
+/* Glass Chips & Pills */
 .chips{display:flex;gap:8px;flex-wrap:wrap}
-.chip{border:1px solid var(--bd);background:var(--card);color:var(--tx);padding:8px 14px;border-radius:99px;font:inherit;font-weight:600;cursor:pointer;display:inline-block}
-.chip:hover{border-color:var(--p)}
-.chip.on{background:var(--p);border-color:var(--p);color:#fff}
-.pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;padding:4px 10px;border-radius:99px;background:color-mix(in srgb,var(--c,var(--p)) 16%,transparent);color:var(--c,var(--p))}
-.lst{display:flex;flex-direction:column;transition:transform .2s,box-shadow .2s}
-.lst:hover{transform:translateY(-3px);box-shadow:0 22px 40px -22px rgba(15,23,42,.4)}
-.cover{width:100%;height:150px;object-fit:cover;border-radius:12px;background:var(--bg);margin-bottom:12px}
-.price{font-size:1.3rem;font-weight:800;color:var(--p)}
-.stepper{display:inline-flex;align-items:center;border:1.5px solid var(--bd);border-radius:12px;overflow:hidden}
-.stepper button{border:0;background:var(--bg);width:34px;height:38px;font-size:18px;cursor:pointer;color:var(--tx)}
-.stepper input,.stepper span{border:0;width:64px;text-align:center;padding:8px 4px;font-weight:600}
-.kpi{padding:18px}.kpi b{display:block;font-size:1.5rem}
-.empty{text-align:center;padding:36px 16px;color:var(--mut)}
+.chip{
+  border:1px solid var(--glass-bd);background:var(--chip-bg);color:var(--chip-tx);
+  padding:8px 14px;border-radius:99px;font:inherit;font-size:13.5px;font-weight:700;
+  cursor:pointer;display:inline-flex;align-items:center;gap:6px;
+  backdrop-filter:blur(16px) saturate(160%);
+  -webkit-backdrop-filter:blur(16px) saturate(160%);
+  box-shadow:var(--glass-sheen);
+  transition:transform .15s,background .15s,border-color .15s;
+}
+.chip:hover{transform:translateY(-1px);background:var(--card-hover);border-color:var(--p2)}
+.chip.on{background:#043318;border-color:#043318;color:#6EEE87;box-shadow:0 6px 16px -6px rgba(4, 35, 17, 0.5)}
+html[data-theme="dark"] .chip.on{background:var(--grad);border-color:transparent;color:#031d0e}
+
+.pill{
+  display:inline-flex;align-items:center;gap:6px;
+  font-size:12px;font-weight:700;padding:4px 10px;border-radius:99px;
+  background:color-mix(in srgb,var(--c,var(--p)) 16%,transparent);
+  color:var(--c,var(--p));
+}
+.pill.sold{background:rgba(220, 38, 38, 0.14);color:var(--red)}
+
+/* Listings & Media */
+.lst{display:flex;flex-direction:column;transition:transform .2s,box-shadow .2s,background .2s}
+.lst:hover{transform:translateY(-4px);background:var(--card-hover);box-shadow:var(--sh-hover), var(--glass-sheen)}
+.cover{width:100%;height:158px;object-fit:cover;border-radius:14px;background:var(--input-bg);margin-bottom:12px;border:1px solid var(--glass-bd)}
+.thumb{width:46px;height:46px;object-fit:cover;border-radius:10px;border:1px solid var(--glass-bd);flex-shrink:0}
+.price{font-size:1.32rem;font-weight:800;color:var(--p)}
+.stepper{display:inline-flex;align-items:center;border:1.5px solid var(--bd);border-radius:12px;overflow:hidden;background:var(--input-bg)}
+.stepper button{border:0;background:transparent;width:34px;height:36px;font-size:18px;font-weight:700;cursor:pointer;color:var(--tx)}
+.stepper button:hover{background:rgba(95, 197, 46, 0.22)}
+.stepper span{width:54px;text-align:center;font-weight:700;font-size:14px}
+
+.kpi{padding:18px}
+.kpi b{display:block;font-size:1.55rem;margin-top:4px;letter-spacing:-.02em}
+.empty{text-align:center;padding:34px 16px;color:var(--mut)}
 .empty .big{font-size:44px;margin-bottom:6px}
-.cam{position:relative;aspect-ratio:4/3;border-radius:16px;overflow:hidden;background:#050806;display:grid;place-items:center}
+
+/* Scanner Dropzone */
+.cam{
+  position:relative;aspect-ratio:4/3;border-radius:16px;overflow:hidden;
+  background:rgba(4, 24, 12, 0.88);display:grid;place-items:center;border:1px solid var(--glass-bd);
+}
 .cam img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.cam .ph{color:#cbd5e1;text-align:center;padding:24px;position:relative}
+.cam .ph{color:#bbf7d0;text-align:center;padding:24px;position:relative}
 .cam .ph .big{font-size:48px}
-.conf{height:8px;border-radius:99px;background:var(--bd);overflow:hidden;margin:6px 0 2px}
-.conf div{height:100%;background:linear-gradient(90deg,var(--p),var(--acc))}
-.tip{background:color-mix(in srgb,var(--acc) 13%,transparent);border-left:3px solid var(--acc);padding:10px 12px;border-radius:10px;font-size:14px;margin:14px 0}
-.disposal-box{background:color-mix(in srgb,var(--c,var(--p)) 9%,transparent);border:1.5px solid color-mix(in srgb,var(--c,var(--p)) 32%,transparent);border-radius:14px;padding:14px 16px;margin:14px 0}
+.dropzone{
+  border:2px dashed color-mix(in srgb,var(--p) 45%,transparent);
+  border-radius:14px;padding:12px;background:var(--input-bg);margin-bottom:12px;
+  backdrop-filter:blur(10px);
+  transition:border-color .15s,background .15s;
+}
+.dropzone:hover{border-color:var(--p)}
+.conf{height:9px;border-radius:99px;background:var(--bd);overflow:hidden;margin:8px 0 4px}
+.conf div{height:100%;background:var(--grad);border-radius:99px}
+
+.tip{
+  background:color-mix(in srgb,var(--acc) 15%,transparent);
+  border-left:3.5px solid var(--acc);
+  padding:11px 14px;border-radius:12px;font-size:14px;margin:14px 0;
+  backdrop-filter:blur(8px);
+}
+.disposal-box{
+  background:color-mix(in srgb,var(--c,var(--p)) 10%,transparent);
+  border:1.5px solid color-mix(in srgb,var(--c,var(--p)) 34%,transparent);
+  border-radius:15px;padding:14px 16px;margin:14px 0;
+  backdrop-filter:blur(8px);
+}
 .disposal-box ol{margin:8px 0 0 18px;padding:0;font-size:14px}
 .disposal-box li{margin-bottom:4px}
-.chat-wrap{display:flex;flex-direction:column;gap:12px;max-height:480px;overflow-y:auto;padding:4px 2px;margin-bottom:16px}
-.msg{max-width:82%;padding:12px 15px;border-radius:16px;font-size:14.5px;white-space:pre-wrap;line-height:1.55}
-.msg.user{align-self:flex-end;background:var(--p);color:#fff;border-bottom-right-radius:4px}
-.msg.assistant{align-self:flex-start;background:var(--bg);border:1px solid var(--bd);color:var(--tx);border-bottom-left-radius:4px}
+
+/* Chat */
+.chat-wrap{
+  display:flex;flex-direction:column;gap:12px;
+  max-height:470px;overflow-y:auto;padding:6px 4px;margin-bottom:16px;
+}
+.msg{max-width:84%;padding:12px 16px;border-radius:17px;font-size:14.5px;white-space:pre-wrap;line-height:1.55;word-wrap:break-word}
+.msg.user{align-self:flex-end;background:#043318;color:#f0fdf4;border-bottom-right-radius:4px;box-shadow:0 8px 20px -10px rgba(4, 35, 17, 0.55)}
+html[data-theme="dark"] .msg.user{background:var(--grad);color:#031d0e}
+.msg.assistant{
+  align-self:flex-start;background:var(--input-bg);
+  border:1px solid var(--glass-bd);color:var(--tx);border-bottom-left-radius:4px;
+  backdrop-filter:blur(12px);
+}
+.msg-time{display:block;font-size:11px;opacity:.72;margin-top:6px;text-align:right}
+
+/* Bars & Tables */
 .bar-track{height:10px;border-radius:99px;background:var(--bd);overflow:hidden;margin-top:6px}
 .bar-fill{height:100%;border-radius:99px;background:var(--c,var(--p))}
-.table{width:100%;border-collapse:collapse}
-.table th,.table td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--bd);font-size:14px;vertical-align:top}
-.table th{color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
-.toasts{position:fixed;right:16px;bottom:16px;display:grid;gap:8px;z-index:50;pointer-events:none}
-.toast{background:#0f172a;color:#fff;padding:12px 16px;border-radius:12px;box-shadow:0 14px 34px -10px rgba(0,0,0,.5);max-width:340px;font-size:14px;animation:toastfade 4.2s ease forwards}
-.toast.ok{background:var(--p2)}.toast.warn{background:#92400e}
-@keyframes toastfade{0%{opacity:0;transform:translateY(8px)}10%,82%{opacity:1;transform:none}100%{opacity:0;transform:translateY(8px)}}
-@media(max-width:600px){.links a{padding:6px 8px;font-size:13px}.stats{grid-template-columns:1fr}.g3,.g4{grid-template-columns:1fr}}
-</style></head><body>
+.table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.table{width:100%;border-collapse:collapse;min-width:480px}
+.table th,.table td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--bd);font-size:14px;vertical-align:middle}
+.table th{color:var(--mut);font-size:11.5px;font-weight:800;text-transform:uppercase;letter-spacing:.06em}
+.table tr:last-child td{border-bottom:0}
+
+/* Frosted Search Bar */
+.search-box{
+  display:flex;gap:8px;align-items:center;
+  background:var(--card);padding:6px;border-radius:15px;
+  border:1px solid var(--glass-bd);
+  backdrop-filter:blur(20px) saturate(175%);
+  box-shadow:var(--sh), var(--glass-sheen);
+  max-width:380px;width:100%;
+}
+.search-box input{border:0;background:transparent;padding:7px 10px;box-shadow:none;backdrop-filter:none}
+.search-box input:focus{box-shadow:none}
+
+/* Frosted Footer */
+.foot{
+  position:relative;z-index:1;
+  text-align:center;padding:16px 20px;font-size:13px;font-weight:600;
+  color:var(--on-bg-mut);
+  background:rgba(255, 255, 255, 0.30);
+  border-top:1px solid rgba(255, 255, 255, 0.45);
+  backdrop-filter:blur(16px) saturate(160%);
+}
+html[data-theme="dark"] .foot{
+  background:rgba(4, 18, 10, 0.60);
+  border-top:1px solid rgba(110, 238, 135, 0.18);
+}
+
+/* Frosted Toasts */
+.toasts{position:fixed;right:16px;bottom:16px;display:grid;gap:8px;z-index:60;pointer-events:none}
+.toast{
+  pointer-events:auto;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  background:rgba(4, 30, 15, 0.88);color:#f0fdf4;padding:12px 15px;border-radius:14px;
+  backdrop-filter:blur(16px);
+  border:1px solid rgba(110, 238, 135, 0.38);
+  box-shadow:0 16px 36px -10px rgba(0, 0, 0, 0.5);
+  max-width:360px;font-size:14px;font-weight:600;
+  animation:toastIn .28s ease both;
+}
+.toast.ok{background:rgba(4, 51, 24, 0.90);border-color:#6EEE87}
+.toast.warn{background:rgba(120, 53, 15, 0.92);border-color:#fbbf24}
+.toast-x{border:0;background:transparent;color:inherit;font-size:17px;line-height:1;cursor:pointer;opacity:.8;padding:0 2px}
+.toast-x:hover{opacity:1}
+@keyframes toastIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+
+/* Spinner */
+.spin{
+  width:15px;height:15px;border-radius:50%;
+  border:2px solid currentColor;border-top-color:transparent;
+  display:inline-block;animation:rot .65s linear infinite;
+}
+@keyframes rot{to{transform:rotate(360deg)}}
+
+@media(max-width:640px){
+  .links a{padding:6px 9px;font-size:13px}
+  .stats{grid-template-columns:1fr}
+  .g3,.g4{grid-template-columns:1fr}
+  .user-badge{display:none}
+  .msg{max-width:92%}
+}
+</style>
+</head>
+<body>
 
 <nav class="nav">
   <a class="brand" href="{{ url_for('home') }}"><span class="logo">♻</span>WasteLoop</a>
@@ -653,7 +1096,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
     <a href="{{ url_for('home') }}" class="{{ 'on' if page=='home' else '' }}">Home</a>
     <a href="{{ url_for('scan_page') }}" class="{{ 'on' if page=='scan' else '' }}">Scan waste</a>
     <a href="{{ url_for('market_page') }}" class="{{ 'on' if page=='market' else '' }}">Marketplace</a>
-    <a href="{{ url_for('chat_page') }}" class="{{ 'on' if page=='chat' else '' }}">AI Chatbot</a>
+    <a href="{{ url_for('chat_page') }}" class="{{ 'on' if page=='chat' else '' }}">AI Assistant</a>
     <a href="{{ url_for('impact_page') }}" class="{{ 'on' if page=='impact' else '' }}">Impact</a>
     {% if me and me.role == 'user' %}
       <a href="{{ url_for('sell_page') }}" class="{{ 'on' if page=='sell' else '' }}">Sell</a>
@@ -662,8 +1105,15 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
       <a href="{{ url_for('cart_page') }}" class="{{ 'on' if page=='cart' else '' }}">Cart<span class="count">{{ cart_count }}</span></a>
       <a href="{{ url_for('orders_page') }}" class="{{ 'on' if page=='orders' else '' }}">Orders</a>
     {% endif %}
+    <button type="button" class="theme-btn" id="themeToggle" aria-label="Toggle color theme" title="Switch Light / Dark Glass">
+      <span id="themeIcon">🌙</span><span id="themeLabel">Dark</span>
+    </button>
     {% if me %}
-      <form method="post" action="{{ url_for('logout') }}" style="margin:0"><button class="btn sm alt" type="submit">Log out</button></form>
+      <span class="user-badge">{{ me.name.split()[0] }} · {{ 'Supplier' if me.role == 'user' else 'Buyer' }}</span>
+      <form method="post" action="{{ url_for('logout') }}" style="margin:0">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button class="btn sm alt" type="submit">Log out</button>
+      </form>
     {% else %}
       <a href="{{ url_for('login_page') }}" class="{{ 'on' if page=='login' else '' }}">Log in</a>
     {% endif %}
@@ -675,58 +1125,77 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
 {% if page == 'home' %}
   <section class="hero">
     <div>
-      <span class="pill" style="--c:#fff;background:rgba(255,255,255,.16)">✨ AI-powered recycling marketplace</span>
+      <span class="pill" style="--c:#6EEE87;background:rgba(110, 238, 135, 0.18)">✨ AI-powered recycling marketplace</span>
       <h1 style="margin:16px 0 14px">Snap waste.<br>Get it identified.<br>Trade it in bulk.</h1>
-      <p>Photograph any waste material. Our AI identifies it, tells you whether to recycle, reuse, compost, sell, donate, or dispose safely, and tracks your CO₂ impact.</p>
-      <div class="row" style="margin-top:22px">
-        <a class="btn warm" href="{{ url_for('scan_page') }}">📸 Scan waste now</a>
-        <a class="btn alt" href="{{ url_for('chat_page') }}">💬 Ask AI Chatbot</a>
+      <p>Photograph any waste material. Our AI identifies it, tells you whether to recycle, reuse, compost, sell, donate, or dispose safely, and tracks your real-world CO₂ impact.</p>
+      <div class="row" style="margin-top:24px">
+        <a class="btn grad" href="{{ url_for('scan_page') }}">📸 Scan waste now</a>
+        <a class="btn alt" href="{{ url_for('chat_page') }}">💬 Ask AI Assistant</a>
         <a class="btn alt" href="{{ url_for('impact_page') }}">🌍 Impact Tracker</a>
       </div>
     </div>
     <div class="stats">
-      <div class="stat"><b>{{ live_count }}</b>Live lots</div>
-      <div class="stat"><b>{{ orders_count }}</b>Orders placed</div>
-      <div class="stat"><b>{{ fmt(impact.total_kg) }} kg</b>Waste diverted</div>
-      <div class="stat"><b>{{ fmt(impact.total_co2) }} kg</b>CO₂ avoided</div>
+      <div class="stat"><b>{{ live_count }}</b><span>Live lots</span></div>
+      <div class="stat"><b>{{ orders_count }}</b><span>Orders placed</span></div>
+      <div class="stat"><b>{{ fmt(impact.total_kg) }} kg</b><span>Waste diverted</span></div>
+      <div class="stat"><b>{{ fmt(impact.total_co2) }} kg</b><span>CO₂ avoided</span></div>
     </div>
   </section>
 
   <div class="g3" style="margin:22px 0 30px">
-    <div class="card step"><div class="n">1</div><h3>📸 Smart Disposal Assistant</h3><p class="meta" style="font-size:14px;margin:0">Snap a photo and get exact guidance: recycle, reuse, compost, sell, donate, or dispose safely.</p></div>
-    <div class="card step"><div class="n">2</div><h3>💬 AI Waste Chatbot</h3><p class="meta" style="font-size:14px;margin:0">Ask about old batteries, tricky plastics, composting, or bottle upcycling anytime.</p></div>
-    <div class="card step"><div class="n">3</div><h3>🌍 Environmental Impact</h3><p class="meta" style="font-size:14px;margin:0">Track landfill diversion, materials recycled, and CO₂ emissions avoided in real time.</p></div>
+    <a class="card step" href="{{ url_for('scan_page') }}">
+      <div class="n">1</div>
+      <h3>📸 Smart Disposal Assistant</h3>
+      <p class="meta" style="font-size:14px;margin:0">Snap a photo and get exact guidance: recycle, reuse, compost, sell, donate, or dispose safely.</p>
+    </a>
+    <a class="card step" href="{{ url_for('chat_page') }}">
+      <div class="n">2</div>
+      <h3>💬 Open AI Assistant</h3>
+      <p class="meta" style="font-size:14px;margin:0">Ask any question with no topic limits — recycling, sustainability, coding, studies, or everyday advice.</p>
+    </a>
+    <a class="card step" href="{{ url_for('impact_page') }}">
+      <div class="n">3</div>
+      <h3>🌍 Environmental Impact</h3>
+      <p class="meta" style="font-size:14px;margin:0">Track landfill diversion, materials recycled, and estimated CO₂ emissions avoided in real time.</p>
+    </a>
   </div>
 
-  <h2 style="margin-bottom:14px">Browse by section</h2>
-  <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(190px,1fr))">
+  <h2 class="sec-title">Browse by section</h2>
+  <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(195px,1fr))">
     {% for c in CATS %}
       <a class="tile" href="{{ url_for('market_page', cat=c.n) }}" style="--c:{{ c.c }}">
         <div style="font-size:30px">{{ c.i }}</div>
         <h3 style="margin:10px 0 6px">{{ c.n }}</h3>
-        <span class="pill" style="--c:{{ c.c }}">{{ cat_counts[c.n] }} lots</span>
+        <span class="pill" style="--c:{{ c.c }}">{{ cat_counts[c.n] }} {{ 'lot' if cat_counts[c.n] == 1 else 'lots' }}</span>
       </a>
     {% endfor %}
   </div>
 
 {% elif page == 'scan' %}
-  <div style="margin-bottom:18px">
+  <div class="page-head">
     <h2>Scan &amp; Smart Disposal Assistant</h2>
-    <p class="meta" style="font-size:15px">Capture or upload a photo. AI classifies the material and recommends whether to recycle, reuse, compost, sell, donate, or dispose safely.</p>
+    <p class="on-bg-mut">Capture or upload a photo. AI classifies the material and recommends whether to recycle, reuse, compost, sell, donate, or dispose safely.</p>
   </div>
   <div class="two">
     <div class="card">
       <div class="cam">
         {% if scan %}
-          <img src="{{ scan.img }}" alt="Captured waste">
+          <img id="scanPreview" src="{{ scan.img }}" alt="Captured waste">
         {% else %}
-          <div class="ph"><div class="big">📷</div><p>Captured or uploaded photo appears here.</p></div>
+          <img id="scanPreview" src="" alt="Preview" style="display:none">
+          <div class="ph" id="scanPlaceholder"><div class="big">📷</div><p>Captured or uploaded photo appears here.</p></div>
         {% endif %}
       </div>
-      <form method="post" enctype="multipart/form-data" style="margin-top:14px">
+      <form method="post" enctype="multipart/form-data" style="margin-top:14px" data-loading="Analyzing with AI…">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="action" value="upload">
-        <div class="field"><label>Camera / Photo</label><input type="file" name="photo" accept="image/*" capture="environment" required></div>
-        <button class="btn warm block" type="submit">📸 Identify &amp; get disposal plan</button>
+        <div class="dropzone">
+          <div class="field" style="margin:0">
+            <label>Camera / Photo (JPG or PNG, max 10 MB)</label>
+            <input type="file" name="photo" accept="image/*" capture="environment" data-preview="scanPreview" data-placeholder="scanPlaceholder" required>
+          </div>
+        </div>
+        <button class="btn grad block" type="submit">📸 Identify &amp; get disposal plan</button>
       </form>
     </div>
 
@@ -749,7 +1218,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
 
         <div class="disposal-box" style="--c:{{ am.c }}">
           <div class="row between">
-            <span class="meta" style="font-weight:700;text-transform:uppercase;letter-spacing:.05em">Smart Disposal Assistant</span>
+            <span class="meta" style="font-weight:800;text-transform:uppercase;letter-spacing:.05em">Smart Disposal Assistant</span>
             <span class="pill" style="--c:{{ am.c }}">{{ am.i }} Recommended: {{ scan.action }}</span>
           </div>
           <p style="margin:8px 0 6px;font-weight:600">{{ scan.reason }}</p>
@@ -761,11 +1230,12 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
         <div class="tip">🔁 <b>Reuse idea:</b> {{ scan.reuse_idea }}</div>
 
         <form method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <div class="two" style="gap:12px;margin-top:12px">
             <div class="field" style="margin:0"><label>Section</label>
               <select name="cat">{% for x in CATS %}<option {{ 'selected' if x.n == c.n else '' }}>{{ x.n }}</option>{% endfor %}</select>
             </div>
-            <div class="field" style="margin:0"><label>Material name</label><input name="item" value="{{ scan.item }}"></div>
+            <div class="field" style="margin:0"><label>Material name</label><input name="item" value="{{ scan.item }}" maxlength="60"></div>
           </div>
           <input type="hidden" name="disp_action" value="{{ scan.action }}">
           <div class="row" style="margin-top:14px">
@@ -775,7 +1245,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
           </div>
           <div class="row" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--bd)">
             <span class="meta">Not selling? Log it to Impact Tracker:</span>
-            <input type="number" name="log_qty" value="1" min="0.1" step="0.1" style="width:86px;padding:7px 10px">
+            <input type="number" name="log_qty" value="1" min="0.1" max="100000" step="0.1" style="width:88px;padding:7px 10px">
             <span class="meta">kg</span>
             <button class="btn warm sm" type="submit" name="action" value="log_impact">🌍 Log {{ scan.action }}</button>
           </div>
@@ -785,17 +1255,20 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
   </div>
 
 {% elif page == 'chat' %}
-  <div class="row between" style="margin-bottom:16px">
+  <div class="row between page-head">
     <div>
-      <h2>💬 AI Waste Chatbot</h2>
-      <p class="meta" style="font-size:15px">Ask anything about recycling rules, battery disposal, composting, or creative bottle reuse.</p>
+      <h2>💬 AI Assistant</h2>
+      <p class="on-bg-mut">Ask anything — waste &amp; recycling, coding, studies, or any general question.</p>
     </div>
     <div class="row">
-      <span class="pill" style="--c:{{ '#15803d' if ai_enabled else '#b45309' }}">
-        {{ '✨ Gemini AI Connected' if ai_enabled else '📘 Built-in Eco Guide' }}
+      <span class="chip" style="cursor:default">
+        {{ '✨ Gemini AI Connected' if ai_enabled else '⚠️ AI Key Not Configured' }}
       </span>
       {% if messages %}
-        <form method="post" style="margin:0"><button class="btn sm alt" type="submit" name="action" value="clear">Clear chat</button></form>
+        <form method="post" style="margin:0">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="chip" type="submit" name="action" value="clear">Clear chat</button>
+        </form>
       {% endif %}
     </div>
   </div>
@@ -803,37 +1276,39 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
   <div class="card">
     <div class="chips" style="margin-bottom:16px">
       {% for q in CHAT_STARTERS %}
-        <form method="post" style="margin:0">
+        <form method="post" style="margin:0" data-loading="Asking…">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <input type="hidden" name="message" value="{{ q }}">
           <button class="chip" type="submit">{{ q }}</button>
         </form>
       {% endfor %}
     </div>
 
-    <div class="chat-wrap">
+    <div class="chat-wrap" id="chatWrap">
       {% if not messages %}
         <div class="empty">
           <div class="big">🤖</div>
-          <h3>Ask your waste &amp; recycling assistant</h3>
-          <p>Tap one of the sample questions above or type your own below.</p>
+          <h3>Ask me anything</h3>
+          <p>Tap a quick prompt above or type any question below — no topic limits.</p>
         </div>
       {% else %}
         {% for m in messages %}
-          <div class="msg {{ m.role }}">{{ m.content }}</div>
+          <div class="msg {{ m.role }}">{{ m.content }}{% if m.created %}<span class="msg-time">{{ fmt_dt(m.created) }}</span>{% endif %}</div>
         {% endfor %}
       {% endif %}
     </div>
 
-    <form method="post" class="row">
-      <input name="message" placeholder='Ask e.g. "What should I do with old batteries?" or "Can this plastic be recycled?"' style="flex:1" required>
+    <form method="post" class="row" data-loading="Thinking…">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input name="message" maxlength="4000" placeholder="Ask anything..." style="flex:1" required>
       <button class="btn" type="submit">Send</button>
     </form>
   </div>
 
 {% elif page == 'impact' %}
-  <div style="margin-bottom:18px">
+  <div class="page-head">
     <h2>🌍 AI Environmental Impact Tracker</h2>
-    <p class="meta" style="font-size:15px">Live calculation of landfill waste diverted, materials recycled/reused, and estimated CO₂ emissions avoided.</p>
+    <p class="on-bg-mut">Live calculation of landfill waste diverted, materials recycled/reused, and estimated CO₂ emissions avoided.</p>
   </div>
 
   <div class="g4" style="margin-bottom:18px">
@@ -863,12 +1338,14 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
       {% else %}
         {% for b in stats.breakdown %}
           {% set c = cat_of(b.cat) %}
+          {% set raw_pct = ((b.co2 / (stats.max_co2 or 1)) * 100)|round|int %}
+          {% set bar_pct = [100, [4, raw_pct]|max]|min %}
           <div style="margin-bottom:14px">
             <div class="row between">
               <span><b>{{ c.i }} {{ b.cat }}</b> <span class="meta">({{ fmt(b.qty) }} kg)</span></span>
               <span class="pill" style="--c:{{ c.c }}">{{ fmt(b.co2) }} kg CO₂</span>
             </div>
-            <div class="bar-track"><div class="bar-fill" style="--c:{{ c.c }};width:{{ ((b.co2 / stats.max_co2) * 100)|round|int }}%"></div></div>
+            <div class="bar-track"><div class="bar-fill" style="--c:{{ c.c }};width:{{ bar_pct }}%"></div></div>
           </div>
         {% endfor %}
       {% endif %}
@@ -877,7 +1354,8 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
     <div class="card">
       <h3>Log a Reuse / Compost / Recycling Action</h3>
       <p class="meta" style="margin:0 0 14px">Diverted waste outside a marketplace sale? Record it here to calculate CO₂ savings.</p>
-      <form method="post">
+      <form method="post" data-loading="Logging…">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="two" style="gap:12px">
           <div class="field"><label>Material section</label>
             <select name="cat">{% for c in CATS %}<option value="{{ c.n }}">{{ c.i }} {{ c.n }} ({{ c.co2 }} kg CO₂/kg)</option>{% endfor %}</select>
@@ -887,8 +1365,8 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
           </div>
         </div>
         <div class="two" style="gap:12px">
-          <div class="field"><label>Item description</label><input name="item" placeholder="e.g. Old kitchen scraps, PET bottles" required></div>
-          <div class="field"><label>Estimated weight (kg)</label><input name="qty" type="number" min="0.1" step="0.1" value="2" required></div>
+          <div class="field"><label>Item description</label><input name="item" maxlength="60" placeholder="e.g. Old kitchen scraps, PET bottles" required></div>
+          <div class="field"><label>Estimated weight (kg)</label><input name="qty" type="number" min="0.1" max="100000" step="0.1" value="2" required></div>
         </div>
         <button class="btn block" type="submit">Add to Impact Tracker</button>
       </form>
@@ -898,32 +1376,40 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
   {% if stats.recent_logs %}
     <div class="card" style="margin-top:18px">
       <h3>Recent logged eco-actions</h3>
-      <table class="table">
-        <thead><tr><th>Material</th><th>Action</th><th>Weight</th><th>CO₂ avoided</th><th>Logged by</th><th>Date</th></tr></thead>
-        <tbody>
-          {% for log in stats.recent_logs %}
-            {% set c = cat_of(log.cat) %}
-            {% set am = action_meta(log.action) %}
-            <tr>
-              <td>{{ c.i }} {{ log.item }}</td>
-              <td><span class="pill" style="--c:{{ am.c }}">{{ am.i }} {{ log.action }}</span></td>
-              <td>{{ fmt(log.qty) }} kg</td>
-              <td><b>{{ fmt(log.co2_saved) }} kg</b></td>
-              <td>{{ log.user_name }}</td>
-              <td>{{ fmt_date(log.created) }}</td>
-            </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>Material</th><th>Action</th><th>Weight</th><th>CO₂ avoided</th><th>Logged by</th><th>Date</th></tr></thead>
+          <tbody>
+            {% for log in stats.recent_logs %}
+              {% set c = cat_of(log.cat) %}
+              {% set am = action_meta(log.action) %}
+              <tr>
+                <td>{{ c.i }} {{ log.item }}</td>
+                <td><span class="pill" style="--c:{{ am.c }}">{{ am.i }} {{ log.action }}</span></td>
+                <td>{{ fmt(log.qty) }} kg</td>
+                <td><b>{{ fmt(log.co2_saved) }} kg</b></td>
+                <td>{{ log.user_name }}</td>
+                <td>{{ fmt_date(log.created) }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
     </div>
   {% endif %}
 
 {% elif page == 'market' %}
-  <div class="row between" style="margin-bottom:18px">
-    <div><h2>Marketplace</h2><p class="meta" style="font-size:15px">Buy waste in bulk, grouped by section.</p></div>
-    <form method="get" action="{{ url_for('market_page') }}" class="row" style="max-width:340px;width:100%">
+  <div class="row between page-head">
+    <div>
+      <h2>Marketplace</h2>
+      <p class="on-bg-mut">Buy sorted waste in bulk, grouped by section.</p>
+    </div>
+    <form method="get" action="{{ url_for('market_page') }}" class="search-box">
       <input type="hidden" name="cat" value="{{ selected_cat }}">
       <input name="q" placeholder="Search material or seller…" value="{{ query }}" style="flex:1">
+      {% if query %}
+        <a class="btn sm alt" href="{{ url_for('market_page', cat=selected_cat) }}" title="Clear search">✕</a>
+      {% endif %}
       <button class="btn sm" type="submit">Search</button>
     </form>
   </div>
@@ -937,21 +1423,30 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
 
   <div class="grid">
     {% if not lots %}
-      <div class="card empty" style="grid-column:1/-1"><div class="big">🗂️</div><h3>No lots here yet</h3><p>{{ 'Be the first to scan and list this material.' if me and me.role=='user' else 'Check back soon or try another section.' }}</p></div>
+      <div class="card empty" style="grid-column:1/-1">
+        <div class="big">🗂️</div>
+        <h3>No lots found</h3>
+        <p>{{ 'Be the first to scan and list this material.' if me and me.role=='user' else 'Try another section or clear your search filter.' }}</p>
+        {% if selected_cat != 'All' or query %}
+          <a class="btn sm" href="{{ url_for('market_page') }}">Show all lots</a>
+        {% endif %}
+      </div>
     {% else %}
       {% for l in lots %}
         {% set c = cat_of(l.cat) %}
+        {% set min_q = [0.5, l.qty]|min %}
         <article class="card lst" style="--c:{{ c.c }}">
-          <img class="cover" src="{{ l.img }}" alt="{{ l.item }}">
-          <span class="pill" style="--c:{{ c.c }}">{{ c.i }} {{ c.n }}</span>
+          <img class="cover" src="{{ l.img }}" alt="{{ l.item }}" loading="lazy">
+          <div><span class="pill" style="--c:{{ c.c }}">{{ c.i }} {{ c.n }}</span></div>
           <h3 style="margin:10px 0 2px">{{ l.item }}</h3>
           <div class="meta">{{ l.qty }} kg available · {{ l.seller_name }}</div>
           <div class="price" style="margin:12px 0">₹{{ fmt(l.price) }}<span class="meta" style="font-size:13px">/kg</span></div>
           <form method="post" action="{{ url_for('cart_add') }}" class="row between" style="margin-top:auto">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="listing_id" value="{{ l.id }}">
             <input type="hidden" name="cat" value="{{ selected_cat }}">
             <input type="hidden" name="q" value="{{ query }}">
-            <input type="number" name="qty" value="{{ [10, l.qty]|min }}" min="0.5" max="{{ l.qty }}" step="0.5" style="width:90px">
+            <input type="number" name="qty" value="{{ [10, l.qty]|min }}" min="{{ min_q }}" max="{{ l.qty }}" step="{{ '0.1' if l.qty < 0.5 else '0.5' }}" style="width:92px" aria-label="Quantity in kg">
             <button class="btn sm" type="submit">Add to cart</button>
           </form>
         </article>
@@ -960,48 +1455,56 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
   </div>
 
 {% elif page == 'cart' %}
-  <h2>Your cart</h2>
-  <div class="two" style="margin-top:14px">
+  <div class="page-head">
+    <h2>Your cart</h2>
+    <p class="on-bg-mut">Review quantities and complete atomic checkout.</p>
+  </div>
+  <div class="two">
     <div class="card">
       {% if lines %}
-        <table class="table">
-          <thead><tr><th>Lot</th><th>Quantity</th><th style="text-align:right">Amount</th><th></th></tr></thead>
-          <tbody>
-            {% for x in lines %}
-              {% set c = cat_of(x.cat) %}
-              <tr>
-                <td>
-                  <span class="pill" style="--c:{{ c.c }}">{{ c.i }} {{ x.cat }}</span>
-                  <div style="font-weight:700;margin-top:6px">{{ x.item }}</div>
-                  <div class="meta">₹{{ fmt(x.price) }}/kg · {{ x.seller_name }}</div>
-                </td>
-                <td>
-                  <div class="stepper">
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Lot</th><th>Quantity (kg)</th><th style="text-align:right">Amount</th><th></th></tr></thead>
+            <tbody>
+              {% for x in lines %}
+                {% set c = cat_of(x.cat) %}
+                <tr>
+                  <td>
+                    <span class="pill" style="--c:{{ c.c }}">{{ c.i }} {{ x.cat }}</span>
+                    <div style="font-weight:700;margin-top:6px">{{ x.item }}</div>
+                    <div class="meta">₹{{ fmt(x.price) }}/kg · {{ x.seller_name }}</div>
+                  </td>
+                  <td>
+                    <div class="stepper">
+                      <form method="post" action="{{ url_for('cart_update') }}" style="margin:0">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="listing_id" value="{{ x.listing_id }}">
+                        <input type="hidden" name="action" value="dec">
+                        <button type="submit" title="Decrease by 0.5 kg (removes at 0)">−</button>
+                      </form>
+                      <span>{{ x.cart_qty }}</span>
+                      <form method="post" action="{{ url_for('cart_update') }}" style="margin:0">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="listing_id" value="{{ x.listing_id }}">
+                        <input type="hidden" name="action" value="inc">
+                        <button type="submit" title="Increase by 0.5 kg">+</button>
+                      </form>
+                    </div>
+                  </td>
+                  <td style="text-align:right;font-weight:800">₹{{ fmt(x.amount) }}</td>
+                  <td>
                     <form method="post" action="{{ url_for('cart_update') }}" style="margin:0">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                       <input type="hidden" name="listing_id" value="{{ x.listing_id }}">
-                      <input type="hidden" name="action" value="dec">
-                      <button type="submit">−</button>
+                      <input type="hidden" name="action" value="remove">
+                      <button class="btn sm danger" type="submit">Remove</button>
                     </form>
-                    <span>{{ x.cart_qty }}</span>
-                    <form method="post" action="{{ url_for('cart_update') }}" style="margin:0">
-                      <input type="hidden" name="listing_id" value="{{ x.listing_id }}">
-                      <input type="hidden" name="action" value="inc">
-                      <button type="submit">+</button>
-                    </form>
-                  </div>
-                </td>
-                <td style="text-align:right;font-weight:700">₹{{ fmt(x.amount) }}</td>
-                <td>
-                  <form method="post" action="{{ url_for('cart_update') }}" style="margin:0">
-                    <input type="hidden" name="listing_id" value="{{ x.listing_id }}">
-                    <input type="hidden" name="action" value="remove">
-                    <button class="btn sm danger" type="submit">Remove</button>
-                  </form>
-                </td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
       {% else %}
         <div class="empty"><div class="big">🛒</div><h3>Your cart is empty</h3><p>Add waste lots from the marketplace.</p><a class="btn" href="{{ url_for('market_page') }}">Go to marketplace</a></div>
       {% endif %}
@@ -1009,11 +1512,12 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
 
     <div class="card">
       <h3>Order summary</h3>
-      <div class="row between" style="margin-top:12px"><span class="meta">Lots</span><span>{{ lines|length }}</span></div>
+      <div class="row between" style="margin-top:12px"><span class="meta">Lots</span><span><b>{{ lines|length }}</b></span></div>
       <div class="row between" style="font-size:1.25rem;margin:10px 0 18px"><b>Total</b><b class="price">₹{{ fmt(subtotal) }}</b></div>
       {% if lines %}
-        <form method="post" action="{{ url_for('checkout') }}">
-          <div class="field"><label>Delivery address</label><textarea name="address" rows="3" placeholder="Plot / street, city, PIN code" required></textarea></div>
+        <form method="post" action="{{ url_for('checkout') }}" data-loading="Placing order…">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="field"><label>Delivery address (min 10 characters)</label><textarea name="address" rows="3" minlength="10" maxlength="300" placeholder="Plot / street, city, PIN code" required></textarea></div>
           <div class="field"><label>Payment method</label>
             <div class="seg">
               <label><input type="radio" name="method" value="UPI" checked><span>UPI</span></label>
@@ -1021,17 +1525,19 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
               <label><input type="radio" name="method" value="Net banking"><span>Net banking</span></label>
             </div>
           </div>
-          <button class="btn warm block" type="submit">Pay ₹{{ fmt(subtotal) }} securely</button>
-          <p class="meta" style="font-size:12px;text-align:center;margin-top:8px">🔒 Demo checkout: no real payment is taken.</p>
+          <button class="btn grad block" type="submit">Pay ₹{{ fmt(subtotal) }} securely</button>
+          <p class="meta" style="font-size:12px;text-align:center;margin:10px 0 0">🔒 Demo checkout: no real payment is taken.</p>
         </form>
       {% endif %}
     </div>
   </div>
 
 {% elif page == 'orders' %}
-  <h2>Your orders</h2>
-  <p class="meta" style="font-size:15px">{{ my_orders|length }} orders · ₹{{ fmt(spent) }} total spend</p>
-  <div style="display:grid;gap:14px;margin-top:14px">
+  <div class="page-head">
+    <h2>Your orders</h2>
+    <p class="on-bg-mut">{{ my_orders|length }} {{ 'order' if my_orders|length == 1 else 'orders' }} · ₹{{ fmt(spent) }} total spend</p>
+  </div>
+  <div style="display:grid;gap:14px">
     {% if my_orders %}
       {% for o in my_orders %}
         <div class="card">
@@ -1039,49 +1545,71 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
             <div><b>{{ o.id }}</b><div class="meta">{{ fmt_dt(o.date) }} · {{ o.method }} · Payment {{ o.payment_id }}</div></div>
             <span class="pill" style="--c:#15803d">✓ Paid ₹{{ fmt(o.total) }}</span>
           </div>
-          <table class="table" style="margin-top:12px"><tbody>
-            {% for i in o.items %}
-              <tr><td>{{ cat_of(i.cat).i }} {{ i.item }}</td><td>{{ i.qty }} kg</td><td>₹{{ fmt(i.price) }}/kg</td><td style="text-align:right">₹{{ fmt(i.amount) }}</td></tr>
-            {% endfor %}
-          </tbody></table>
+          <div class="table-wrap" style="margin-top:12px">
+            <table class="table">
+              <tbody>
+                {% for i in o.items %}
+                  <tr><td>{{ cat_of(i.cat).i }} {{ i.item }}</td><td>{{ i.qty }} kg</td><td>₹{{ fmt(i.price) }}/kg</td><td style="text-align:right;font-weight:700">₹{{ fmt(i.amount) }}</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
           <p class="meta" style="margin:10px 0 0">Deliver to: {{ o.address }}</p>
         </div>
       {% endfor %}
     {% else %}
-      <div class="card empty"><div class="big">📦</div><h3>No orders yet</h3><a class="btn" href="{{ url_for('market_page') }}">Browse marketplace</a></div>
+      <div class="card empty"><div class="big">📦</div><h3>No orders yet</h3><p>Completed purchases will appear here with itemized receipts.</p><a class="btn" href="{{ url_for('market_page') }}">Browse marketplace</a></div>
     {% endif %}
   </div>
 
 {% elif page == 'sell' %}
-  <h2>Sell waste</h2>
-  <div class="g3" style="margin:14px 0 22px">
+  <div class="page-head">
+    <h2>Sell waste</h2>
+    <p class="on-bg-mut">Upload a photo for AI detection, set your weight and price, and track bulk sales.</p>
+  </div>
+  <div class="g3" style="margin-bottom:20px">
     <div class="card kpi"><span class="meta">Active lots</span><b>{{ active_lots }}</b></div>
-    <div class="card kpi"><span class="meta">Kg sold</span><b>{{ kg_sold }}</b></div>
-    <div class="card kpi"><span class="meta">Revenue</span><b>₹{{ fmt(revenue) }}</b></div>
+    <div class="card kpi"><span class="meta">Kg sold</span><b>{{ fmt(kg_sold) }} kg</b></div>
+    <div class="card kpi"><span class="meta">Revenue</span><b style="color:var(--p)">₹{{ fmt(revenue) }}</b></div>
   </div>
 
   <div class="two">
     <div class="card">
-      <h3>New lot</h3>
-      {% if pf %}
-        <img src="{{ pf.img }}" alt="" style="width:96px;height:96px;object-fit:cover;border-radius:14px;margin:8px 0">
-      {% endif %}
-      <form method="post" action="{{ url_for('sell_photo') }}" enctype="multipart/form-data" class="row" style="margin:10px 0 14px">
-        <input type="file" name="photo" accept="image/*" capture="environment" style="flex:1" required>
-        <button class="btn alt sm" type="submit">Upload &amp; identify</button>
-        <a class="btn alt sm" href="{{ url_for('scan_page') }}">Use scanner</a>
+      <div class="row between" style="margin-bottom:10px">
+        <h3 style="margin:0">New lot</h3>
+        {% if pf %}
+          <span class="pill" style="--c:#15803d">✓ Photo ready</span>
+        {% else %}
+          <span class="pill" style="--c:#b45309">Step 1: Add photo</span>
+        {% endif %}
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <img id="sellPreview" src="{{ pf.img if pf else '' }}" alt="Lot preview" style="width:92px;height:92px;object-fit:cover;border-radius:14px;border:1px solid var(--glass-bd);{{ '' if pf else 'display:none' }}">
+        {% if pf %}
+          <div>
+            <span class="pill" style="--c:{{ cat_of(pf.cat).c }}">{{ cat_of(pf.cat).i }} {{ pf.cat }}</span>
+            <div class="meta" style="margin-top:6px">Recommended: <b>{{ pf.action }}</b></div>
+          </div>
+        {% endif %}
+      </div>
+      <form method="post" action="{{ url_for('sell_photo') }}" enctype="multipart/form-data" class="row" style="margin:10px 0 16px" data-loading="Identifying…">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="file" name="photo" accept="image/*" capture="environment" data-preview="sellPreview" style="flex:1;min-width:180px" required>
+        <button class="btn grad sm" type="submit">Upload &amp; identify</button>
+        <a class="btn alt sm" href="{{ url_for('scan_page') }}">Full scanner</a>
       </form>
 
-      <form method="post" action="{{ url_for('sell_publish') }}">
+      <form method="post" action="{{ url_for('sell_publish') }}" data-loading="Publishing…">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="field"><label>Section</label>
           <select name="cat">{% for c in CATS %}<option {{ 'selected' if pf and pf.cat == c.n else '' }}>{{ c.n }}</option>{% endfor %}</select>
         </div>
-        <div class="field"><label>Material name</label><input name="item" value="{{ pf.item if pf else '' }}" placeholder="e.g. Clean HDPE bottles" required></div>
+        <div class="field"><label>Material name</label><input name="item" maxlength="80" value="{{ pf.item if pf else '' }}" placeholder="e.g. Clean HDPE bottles" required></div>
         <div class="two" style="gap:12px">
-          <div class="field"><label>Quantity (kg)</label><input name="qty" type="number" min="0.5" step="0.5" required></div>
-          <div class="field"><label>Price per kg (₹)</label><input name="price" type="number" min="0" step="0.5" required></div>
+          <div class="field"><label>Quantity (kg)</label><input name="qty" type="number" min="0.5" max="100000" step="0.5" required></div>
+          <div class="field"><label>Price per kg (₹)</label><input name="price" type="number" min="0" max="1000000" step="0.5" required></div>
         </div>
-        <button class="btn block" type="submit">Publish lot</button>
+        <button class="btn block" type="submit" {{ '' if pf else 'disabled title="Upload a photo first"' }}>Publish lot</button>
       </form>
     </div>
 
@@ -1089,43 +1617,58 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
       <h3>My lots</h3>
       {% if mine %}
         {% for l in mine %}
-          <div class="row between" style="padding:10px 0;border-bottom:1px solid var(--bd)">
-            <div><b>{{ l.item }}</b><div class="meta">{{ cat_of(l.cat).i }} {{ l.cat }} · {{ l.qty }} kg · ₹{{ fmt(l.price) }}/kg</div></div>
+          <div class="row between" style="padding:11px 0;border-bottom:1px solid var(--bd)">
+            <div class="row" style="gap:11px">
+              <img class="thumb" src="{{ l.img }}" alt="{{ l.item }}" loading="lazy">
+              <div>
+                <div class="row" style="gap:6px">
+                  <b>{{ l.item }}</b>
+                  {% if l.qty <= 0 %}<span class="pill sold">Sold out</span>{% endif %}
+                </div>
+                <div class="meta">{{ cat_of(l.cat).i }} {{ l.cat }} · {{ l.qty }} kg · ₹{{ fmt(l.price) }}/kg</div>
+              </div>
+            </div>
             <form method="post" action="{{ url_for('sell_delete', lot_id=l.id) }}" style="margin:0">
-              <button class="btn sm danger" type="submit">Remove</button>
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button class="btn sm danger" type="submit" data-confirm="Remove '{{ l.item }}' from the marketplace?">Remove</button>
             </form>
           </div>
         {% endfor %}
       {% else %}
-        <div class="empty">No lots yet. Publish your first one.</div>
+        <div class="empty"><div class="big">📋</div><h3>No lots yet</h3><p>Upload a photo on the left and publish your first bulk lot.</p></div>
       {% endif %}
     </div>
   </div>
 
   <div class="card" style="margin-top:18px">
-    <h3>Sales</h3>
+    <h3>Sales history</h3>
     {% if not sales %}
-      <p class="meta">No sales yet. Sales appear here after buyers pay.</p>
+      <p class="meta" style="margin:0">No sales yet. Completed buyer orders appear here automatically.</p>
     {% else %}
-      <table class="table">
-        <thead><tr><th>Item</th><th>Qty (kg)</th><th>Amount</th><th>Date</th></tr></thead>
-        <tbody>
-          {% for s in sales %}
-            <tr><td>{{ s.item }}</td><td>{{ s.qty }}</td><td>₹{{ fmt(s.amount) }}</td><td>{{ fmt_date(s.date) }}</td></tr>
-          {% endfor %}
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>Item</th><th>Qty (kg)</th><th>Amount</th><th>Date</th></tr></thead>
+          <tbody>
+            {% for s in sales %}
+              <tr><td>{{ s.item }}</td><td>{{ s.qty }} kg</td><td><b>₹{{ fmt(s.amount) }}</b></td><td>{{ fmt_date(s.date) }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
     {% endif %}
   </div>
 
 {% elif page == 'login' %}
-  <div class="two" style="align-items:center;max-width:960px;margin:24px auto">
-    <div>
-      <h1 style="font-size:clamp(2rem,4.5vw,2.9rem)">Welcome to WasteLoop</h1>
-      <p class="meta" style="font-size:16px">Suppliers photograph and list waste. Buyers purchase it in bulk by section. Choose your role when you sign up.</p>
-      <div class="two" style="margin-top:20px;gap:14px">
-        <div class="card kpi"><b>🧑‍🏭</b><span class="meta">Supplier: list and sell waste</span></div>
-        <div class="card kpi"><b>🛒</b><span class="meta">Buyer: purchase by the kilogram</span></div>
+  <div class="two" style="align-items:center;max-width:960px;margin:20px auto">
+    <div class="hero" style="grid-template-columns:1fr;padding:clamp(24px,4vw,40px)">
+      <div>
+        <span class="pill" style="--c:#6EEE87;background:rgba(110, 238, 135, 0.18)">♻ WasteLoop Account</span>
+        <h1 style="font-size:clamp(1.9rem,4vw,2.75rem);margin:14px 0 10px">Welcome to WasteLoop</h1>
+        <p>Suppliers photograph and list sorted waste. Buyers purchase verified material in bulk by the kilogram.</p>
+        <div class="stats" style="margin-top:20px">
+          <div class="stat"><b>🧑‍🏭</b><span>Supplier: scan, list &amp; sell waste</span></div>
+          <div class="stat"><b>🛒</b><span>Buyer: purchase bulk lots by kg</span></div>
+        </div>
       </div>
     </div>
 
@@ -1135,10 +1678,11 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
         <a href="{{ url_for('login_page', mode='signup') }}" class="{{ 'on' if mode=='signup' else '' }}">Sign up</a>
       </div>
 
-      <form method="post" action="{{ url_for('login_page') }}">
+      <form method="post" action="{{ url_for('login_page') }}" data-loading="{{ 'Creating account…' if mode=='signup' else 'Logging in…' }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="mode" value="{{ mode }}">
         {% if mode == 'signup' %}
-          <div class="field"><label>Full name</label><input name="name" autocomplete="name" required></div>
+          <div class="field"><label>Full name</label><input name="name" maxlength="80" autocomplete="name" required></div>
           <div class="field"><label>I am a</label>
             <div class="seg">
               <label><input type="radio" name="role" value="user" checked><span>Supplier</span></label>
@@ -1146,9 +1690,15 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
             </div>
           </div>
         {% endif %}
-        <div class="field"><label>Email</label><input name="email" type="email" autocomplete="email" required></div>
-        <div class="field"><label>Password (min 6 characters)</label><input name="password" type="password" minlength="6" required></div>
-        <button class="btn block" type="submit">{{ 'Create account' if mode=='signup' else 'Log in' }}</button>
+        <div class="field"><label>Email</label><input name="email" type="email" maxlength="120" autocomplete="email" required></div>
+        <div class="field">
+          <label>Password (min 6 characters)</label>
+          <div class="pw-wrap">
+            <input id="pwInput" name="password" type="password" minlength="6" maxlength="128" autocomplete="{{ 'new-password' if mode=='signup' else 'current-password' }}" required>
+            <button type="button" class="pw-toggle" id="pwToggle" aria-label="Toggle password visibility">Show</button>
+          </div>
+        </div>
+        <button class="btn grad block" type="submit">{{ 'Create account' if mode=='signup' else 'Log in' }}</button>
       </form>
     </div>
   </div>
@@ -1156,15 +1706,127 @@ input:focus,select:focus,textarea:focus{border-color:var(--p);box-shadow:0 0 0 4
 
 </section></main>
 
-<div class="toasts">
+<footer class="foot">
+  WasteLoop · AI Waste-to-Resource Marketplace · Turning sorted waste into measurable climate impact
+</footer>
+
+<div class="toasts" id="toastBox">
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for cat, msg in messages %}
-      <div class="toast {{ cat }}">{{ msg }}</div>
+      <div class="toast {{ cat }}">
+        <span>{{ msg }}</span>
+        <button type="button" class="toast-x" aria-label="Dismiss">&times;</button>
+      </div>
     {% endfor %}
   {% endwith %}
 </div>
-</body></html>
+
+<script>
+(function(){
+  // 1. Theme toggle (Light Glass / Dark Glass)
+  var root = document.documentElement;
+  var toggleBtn = document.getElementById("themeToggle");
+  var iconEl = document.getElementById("themeIcon");
+  var labelEl = document.getElementById("themeLabel");
+  function syncThemeUI() {
+    var dark = root.getAttribute("data-theme") === "dark";
+    if (iconEl) iconEl.textContent = dark ? "☀️" : "🌙";
+    if (labelEl) labelEl.textContent = dark ? "Light" : "Dark";
+  }
+  syncThemeUI();
+  if (toggleBtn) {
+    toggleBtn.addEventListener("click", function() {
+      var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { localStorage.setItem("wl-theme", next); } catch (e) {}
+      syncThemeUI();
+    });
+  }
+
+  // 2. Instant client-side image preview on /scan and /sell
+  document.querySelectorAll("input[type=file][data-preview]").forEach(function(input) {
+    input.addEventListener("change", function() {
+      var file = input.files && input.files[0];
+      if (!file) return;
+      var img = document.getElementById(input.getAttribute("data-preview"));
+      var phId = input.getAttribute("data-placeholder");
+      var ph = phId ? document.getElementById(phId) : null;
+      if (img) {
+        img.src = URL.createObjectURL(file);
+        img.style.display = "block";
+      }
+      if (ph) ph.style.display = "none";
+    });
+  });
+
+  // 3. Loading indicator on AI / checkout forms (resets safely on bfcache back-nav)
+  document.querySelectorAll("form[data-loading]").forEach(function(form) {
+    form.addEventListener("submit", function() {
+      var btn = form.querySelector("button[type=submit]");
+      var text = form.getAttribute("data-loading") || "Working…";
+      if (!btn || btn.disabled) return;
+      if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+      setTimeout(function() {
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spin"></span> ' + text;
+      }, 0);
+    });
+  });
+  window.addEventListener("pageshow", function(evt) {
+    if (!evt.persisted) return;
+    document.querySelectorAll("button[data-orig-html]").forEach(function(btn) {
+      btn.disabled = false;
+      btn.innerHTML = btn.dataset.origHtml;
+    });
+  });
+
+  // 4. Delete confirmation prompts
+  document.querySelectorAll("button[data-confirm]").forEach(function(btn) {
+    btn.addEventListener("click", function(e) {
+      if (!window.confirm(btn.getAttribute("data-confirm"))) {
+        e.preventDefault();
+      }
+    });
+  });
+
+  // 5. Auto-scroll chat to latest message
+  var chatWrap = document.getElementById("chatWrap");
+  if (chatWrap) {
+    chatWrap.scrollTop = chatWrap.scrollHeight;
+  }
+
+  // 6. Password Show/Hide toggle on /login
+  var pwInput = document.getElementById("pwInput");
+  var pwToggle = document.getElementById("pwToggle");
+  if (pwInput && pwToggle) {
+    pwToggle.addEventListener("click", function() {
+      var showing = pwInput.type === "text";
+      pwInput.type = showing ? "password" : "text";
+      pwToggle.textContent = showing ? "Show" : "Hide";
+    });
+  }
+
+  // 7. Dismissible auto-fading toasts
+  document.querySelectorAll("#toastBox .toast").forEach(function(toast) {
+    var closeBtn = toast.querySelector(".toast-x");
+    var remove = function() {
+      toast.style.transition = "opacity .25s ease, transform .25s ease";
+      toast.style.opacity = "0";
+      toast.style.transform = "translateY(8px)";
+      setTimeout(function() { toast.remove(); }, 260);
+    };
+    if (closeBtn) closeBtn.addEventListener("click", remove);
+    setTimeout(remove, 4500);
+  });
+})();
+</script>
+</body>
+</html>
 """
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=True)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", 5000)),
+        debug=os.getenv("FLASK_DEBUG", "false").lower() == "true",
+    )
