@@ -1,6 +1,6 @@
 # ♻️ WasteLoop — AI Waste-to-Resource Marketplace
 
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7?style=for-the-badge&logo=render&logoColor=000)](https://YOUR-RENDER-URL.onrender.com)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7?style=for-the-badge&logo=render&logoColor=000)](https://wasteloop-lroc.onrender.com/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=fff)](https://fastapi.tiangolo.com/)
 [![Flask](https://img.shields.io/badge/Flask-000000?style=for-the-badge&logo=flask&logoColor=fff)](https://flask.palletsprojects.com/)
 [![PostgreSQL](https://img.shields.io/badge/Neon%20PostgreSQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=fff)](https://neon.tech/)
